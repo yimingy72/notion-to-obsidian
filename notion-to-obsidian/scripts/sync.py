@@ -12,6 +12,7 @@ Usage:
 """
 
 import argparse
+import datetime
 import json
 import os
 import re
@@ -1660,6 +1661,249 @@ def flatten_page_tree(tree, parent_group=''):
     return result
 
 
+# ─── Database grouping (Feature 1) ─────────────────────────────────
+
+_DB_CONFIG_PATH = os.path.expanduser(
+    '~/.claude/skills/notion-to-obsidian/db_config.json'
+)
+_GROUPING_FIELD_BLOCKLIST = {
+    '状态', 'status', '进度', 'progress', 'priority', '优先级',
+    '难度', 'difficulty', '来源', 'source', '类型', 'type',
+}
+
+
+def load_db_config():
+    """Load database grouping config from disk."""
+    try:
+        with open(_DB_CONFIG_PATH, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+            if isinstance(data, dict) and 'databases' in data:
+                return data
+    except (FileNotFoundError, json.JSONDecodeError):
+        pass
+    return {'version': 1, 'databases': {}}
+
+
+def save_db_config(config):
+    """Persist database grouping config to disk."""
+    os.makedirs(os.path.dirname(_DB_CONFIG_PATH), exist_ok=True)
+    with open(_DB_CONFIG_PATH, 'w', encoding='utf-8') as f:
+        json.dump(config, f, ensure_ascii=False, indent=2)
+
+
+def analyze_database_schema(db_id):
+    """Fetch database schema via Notion API. Returns schema dict or None."""
+    result = subprocess.run(
+        ['notion', 'api', 'get', f'databases/{db_id}'],
+        capture_output=True, text=True
+    )
+    if result.returncode != 0:
+        return None
+    try:
+        return json.loads(result.stdout)
+    except json.JSONDecodeError:
+        return None
+
+
+def detect_grouping_fields(schema):
+    """Return candidate select field names for directory grouping.
+
+    Rules:
+    - Only 'select' type (not multi_select, which maps one entry to multiple dirs)
+    - < 20 unique options
+    - Name not in blocklist (status/priority/difficulty fields)
+    - Sorted by option count descending (most discriminating first)
+    """
+    if not schema:
+        return []
+    properties = schema.get('properties', {})
+    candidates = []
+    for name, prop in properties.items():
+        if prop.get('type') != 'select':
+            continue
+        if name.lower() in _GROUPING_FIELD_BLOCKLIST:
+            continue
+        options = prop.get('select', {}).get('options', [])
+        if 0 < len(options) < 20:
+            candidates.append((name, options))
+    # Sort by option count descending
+    candidates.sort(key=lambda x: len(x[1]), reverse=True)
+    return [name for name, _ in candidates]
+
+
+def _sanitize_path_component(value):
+    """Remove filesystem-unsafe characters from a directory name."""
+    return re.sub(r'[/\\:*?"<>|]', '_', value).strip() or '_'
+
+
+def build_group_path(properties, grouping_fields):
+    """Build directory group path from page properties and chosen fields.
+
+    Returns '' for flat export, 'val1' for 1-level, 'val1/val2' for 2-level.
+    Entries with no value for a field go into '_未分类'.
+    """
+    if not grouping_fields:
+        return ''
+    parts = []
+    for field in grouping_fields[:2]:  # max 2 levels
+        prop = properties.get(field, {})
+        select_val = prop.get('select') or {}
+        name = select_val.get('name', '').strip() if select_val else ''
+        parts.append(_sanitize_path_component(name) if name else '_未分类')
+    return os.path.join(*parts) if parts else ''
+
+
+def prompt_grouping_fields(candidates, schema):
+    """Interactive stdin menu to choose grouping fields.
+
+    Returns list of 0, 1, or 2 field names.
+    """
+    # Build display with option samples
+    props = schema.get('properties', {}) if schema else {}
+    print('\n  Multiple grouping field candidates found:')
+    print('    0. No grouping (flat export)')
+    for i, name in enumerate(candidates[:4], start=1):
+        opts = [o['name'] for o in props.get(name, {}).get('select', {}).get('options', [])]
+        sample = ', '.join(opts[:3])
+        if len(opts) > 3:
+            sample += ', ...'
+        print(f'    {i}. {name} ({len(opts)} options: {sample})')
+    if len(candidates) >= 2:
+        print(f'    {len(candidates) + 1}. {candidates[0]} + {candidates[1]} (2-level hierarchy)')
+
+    choices_count = min(len(candidates), 4)
+    max_choice = choices_count + (1 if len(candidates) >= 2 else 0)
+
+    try:
+        raw = input(f'  Enter choice [0-{max_choice}]: ').strip()
+        choice = int(raw)
+    except (ValueError, EOFError):
+        print('  Invalid input, defaulting to flat export.')
+        return []
+
+    if choice == 0:
+        return []
+    elif 1 <= choice <= choices_count:
+        return [candidates[choice - 1]]
+    elif choice == max_choice and len(candidates) >= 2:
+        return [candidates[0], candidates[1]]
+    else:
+        print('  Invalid choice, defaulting to flat export.')
+        return []
+
+
+def get_grouping_for_database(db_id, schema):
+    """Determine grouping fields for a database.
+
+    Uses cached config if available, otherwise detects and asks user.
+    Returns list of field names (empty = flat).
+    """
+    config = load_db_config()
+    db_entry = config['databases'].get(db_id)
+
+    if db_entry is not None:
+        # Already configured — return cached choice
+        fields = db_entry.get('grouping_fields', [])
+        if fields:
+            print(f'  Using saved grouping: {" / ".join(fields)}')
+        return fields
+
+    # New database — detect candidates
+    candidates = detect_grouping_fields(schema)
+
+    if len(candidates) == 0:
+        grouping_fields = []
+    elif len(candidates) == 1:
+        grouping_fields = [candidates[0]]
+        print(f'  Auto-grouping by: {candidates[0]}')
+    else:
+        grouping_fields = prompt_grouping_fields(candidates, schema)
+
+    # Persist choice
+    config['databases'][db_id] = {
+        'grouping_fields': grouping_fields,
+        'configured_at': datetime.datetime.utcnow().isoformat() + 'Z',
+    }
+    save_db_config(config)
+    return grouping_fields
+
+
+# ─── Page metadata + incremental sync cache (Feature 2) ─────────────
+
+def get_page_metadata(page_id):
+    """Fetch page metadata (last_edited_time, properties) via Notion API.
+
+    Returns dict with at least {'last_edited_time': str, 'properties': dict}
+    or None on failure.
+    """
+    result = subprocess.run(
+        ['notion', 'api', 'get', f'pages/{page_id}'],
+        capture_output=True, text=True
+    )
+    if result.returncode != 0:
+        return None
+    try:
+        data = json.loads(result.stdout)
+        return {
+            'last_edited_time': data.get('last_edited_time', ''),
+            'properties': data.get('properties', {}),
+        }
+    except json.JSONDecodeError:
+        return None
+
+
+def load_sync_cache(output_dir):
+    """Load incremental sync cache for the given output directory."""
+    cache_path = os.path.join(output_dir, '.notion_sync_cache.json')
+    try:
+        with open(cache_path, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+            if isinstance(data, dict) and 'pages' in data:
+                return data
+    except (FileNotFoundError, json.JSONDecodeError):
+        pass
+    return {'version': 1, 'pages': {}}
+
+
+def save_sync_cache(output_dir, cache):
+    """Atomically write sync cache to disk."""
+    cache_path = os.path.join(output_dir, '.notion_sync_cache.json')
+    tmp_path = cache_path + '.tmp'
+    os.makedirs(output_dir, exist_ok=True)
+    with open(tmp_path, 'w', encoding='utf-8') as f:
+        json.dump(cache, f, ensure_ascii=False, indent=2)
+    os.replace(tmp_path, cache_path)
+
+
+def is_cache_valid(cache_entry, last_edited_time, output_dir):
+    """Return True if cached entry is up-to-date and output file exists."""
+    return (
+        cache_entry.get('last_edited_time') == last_edited_time
+        and bool(last_edited_time)
+        and os.path.exists(os.path.join(output_dir, cache_entry.get('output_path', '')))
+    )
+
+
+def run_cache_info(args):
+    """Show sync cache statistics for a given vault folder."""
+    output_dir = os.path.join(os.path.expanduser(args.vault), args.folder)
+    cache = load_sync_cache(output_dir)
+    pages = cache.get('pages', {})
+    if not pages:
+        print('No sync cache found.')
+        return
+    print(f'Cached pages: {len(pages)}')
+    latest = max((e.get('synced_at', '') for e in pages.values()), default='')
+    if latest:
+        print(f'Last sync:    {latest}')
+    stale = sum(
+        1 for e in pages.values()
+        if not os.path.exists(os.path.join(output_dir, e.get('output_path', '')))
+    )
+    if stale:
+        print(f'Stale entries (file missing): {stale}')
+
+
 def run_cli_mode(args):
     """Execute CLI export mode — supports both databases and page trees."""
     vault_path = os.path.expanduser(args.vault)
@@ -1721,12 +1965,31 @@ def run_cli_mode(args):
             capture_output=True, text=True
         )
         if db_result.returncode == 0 and db_result.stdout.strip():
-            db_pages = []
+            raw_entries = []
             for line in db_result.stdout.strip().split('\n'):
                 m = re.match(r'([0-9a-f-]{36})\s+(.*)', line.strip())
                 if m:
-                    db_pages.append({'id': m.group(1), 'title': m.group(2).strip(), 'group': '', 'is_index': False})
-            if db_pages:
+                    raw_entries.append((m.group(1), m.group(2).strip()))
+
+            if raw_entries:
+                # Feature 1: determine grouping fields for this database
+                schema = analyze_database_schema(root_id)
+                grouping_fields = get_grouping_for_database(root_id, schema) if schema else []
+
+                # Fetch metadata per entry (last_edited_time + properties for grouping)
+                db_pages = []
+                for entry_id, entry_title in raw_entries:
+                    meta = get_page_metadata(entry_id)
+                    props = meta['properties'] if meta else {}
+                    group = build_group_path(props, grouping_fields)
+                    db_pages.append({
+                        'id': entry_id,
+                        'title': entry_title,
+                        'group': group,
+                        'is_index': False,
+                        '_last_edited_time': meta['last_edited_time'] if meta else None,
+                    })
+
                 pages = db_pages
                 print(f'  Found database with {len(pages)} entries')
 
@@ -1748,17 +2011,37 @@ def run_cli_mode(args):
 
     # Step 3: Export each page
     print('Phase 3: Exporting pages and downloading assets...')
+
+    # Feature 2: load incremental sync cache
+    cache = load_sync_cache(output_dir)
+    cache_hits = 0
+    force = getattr(args, 'force', False)
+
     for p in pages:
         article_name = p['title']
         group = p['group']
         page_id = p['id']
 
-        # Determine output directory
-        if group:
-            md_dir = os.path.join(output_dir, group)
-        else:
-            md_dir = output_dir
+        # Determine output directory and final file path
+        md_dir = os.path.join(output_dir, group) if group else output_dir
         os.makedirs(md_dir, exist_ok=True)
+        md_path = os.path.join(md_dir, f'{article_name}.md')
+        relative_output = os.path.relpath(md_path, output_dir)
+
+        # Feature 2: get last_edited_time for cache check
+        last_edited = p.get('_last_edited_time')
+        if last_edited is None and not force:
+            # page-tree path: fetch lazily
+            meta = get_page_metadata(page_id)
+            last_edited = meta['last_edited_time'] if meta else None
+
+        # Feature 2: cache hit check
+        if not force and last_edited:
+            cached = cache.get('pages', {}).get(page_id)
+            if cached and is_cache_valid(cached, last_edited, output_dir):
+                print(f'  Skipping (unchanged): {group + "/" if group else ""}{article_name}')
+                cache_hits += 1
+                continue
 
         print(f'  Exporting: {group + "/" if group else ""}{article_name}')
 
@@ -1772,7 +2055,6 @@ def run_cli_mode(args):
         content_without_markers = re.sub(
             r'<!--.*?-->|^\s*$', '', md_content, flags=re.MULTILINE
         ).strip()
-        # Remove the title line too
         content_without_markers = re.sub(r'^#\s+.*$', '', content_without_markers, count=1, flags=re.MULTILINE).strip()
         if not content_without_markers and p.get('is_index'):
             print(f'    Skipping (index page with no content)')
@@ -1816,14 +2098,25 @@ def run_cli_mode(args):
         md_content = fix_markdown(md_content, strip_leading_spaces=True)
 
         # Write to vault
-        md_path = os.path.join(md_dir, f'{article_name}.md')
         with open(md_path, 'w', encoding='utf-8') as fh:
             fh.write(md_content)
         stats['pages'] += 1
 
+        # Feature 2: update cache entry
+        cache.setdefault('pages', {})[page_id] = {
+            'last_edited_time': last_edited or '',
+            'output_path': relative_output,
+            'synced_at': datetime.datetime.utcnow().isoformat() + 'Z',
+        }
+
+    # Feature 2: persist cache
+    save_sync_cache(output_dir, cache)
+
     print()
     print('Done!')
     print(f'  Pages exported:   {stats["pages"]}')
+    if cache_hits:
+        print(f'  Skipped (cached): {cache_hits}')
     print(f'  Images downloaded: {stats["images"]}')
     print(f'  Tools downloaded:  {stats["tools"]}')
     print(f'  Docs downloaded:   {stats["docs"]}')
@@ -1851,9 +2144,16 @@ def main():
     cli_parser.add_argument('--db', '-d', required=True, help='Page or database name/ID to export')
     cli_parser.add_argument('--vault', '-v', required=True, help='Obsidian vault path')
     cli_parser.add_argument('--folder', '-f', required=True, help='Target folder name in vault')
+    cli_parser.add_argument('--force', '-F', action='store_true',
+                            help='Bypass cache and re-sync all pages')
 
     # List mode
     subparsers.add_parser('list', help='List available Notion pages and databases')
+
+    # Cache info mode
+    cache_parser = subparsers.add_parser('cache-info', help='Show sync cache statistics')
+    cache_parser.add_argument('--vault', '-v', required=True, help='Obsidian vault path')
+    cache_parser.add_argument('--folder', '-f', required=True, help='Target folder name in vault')
 
     args = parser.parse_args()
 
@@ -1861,6 +2161,8 @@ def main():
         run_zip_mode(args)
     elif args.mode == 'cli':
         run_cli_mode(args)
+    elif args.mode == 'cache-info':
+        run_cache_info(args)
     elif args.mode == 'list':
         items = run_cli_list()
         if items:
