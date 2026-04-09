@@ -1709,10 +1709,26 @@ def run_cli_mode(args):
         print(f'Error: Could not find "{target}" in Notion')
         sys.exit(1)
 
-    # Step 2: Discover page tree
+    # Step 2: Discover page tree (or query database entries)
     print('Phase 2: Discovering page tree...')
     tree = discover_page_tree(root_id)
     pages = flatten_page_tree(tree)
+
+    if not pages:
+        # Try treating root as a database — query its entries
+        db_result = subprocess.run(
+            ['notion', 'database', 'query', root_id, '--llm'],
+            capture_output=True, text=True
+        )
+        if db_result.returncode == 0 and db_result.stdout.strip():
+            db_pages = []
+            for line in db_result.stdout.strip().split('\n'):
+                m = re.match(r'([0-9a-f-]{36})\s+(.*)', line.strip())
+                if m:
+                    db_pages.append({'id': m.group(1), 'title': m.group(2).strip(), 'group': '', 'is_index': False})
+            if db_pages:
+                pages = db_pages
+                print(f'  Found database with {len(pages)} entries')
 
     if not pages:
         print('  No child pages found. Trying to export as single page...')
