@@ -26,7 +26,7 @@ A Claude Code skill + standalone Python script for syncing Notion workspace cont
 ## Installation
 
 ```bash
-git clone https://github.com/YOUR_USERNAME/notion-to-obsidian
+git clone https://github.com/yimingy72/notion-to-obsidian
 cd notion-to-obsidian
 ```
 
