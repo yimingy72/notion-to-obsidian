@@ -1705,18 +1705,65 @@ def analyze_database_schema(db_id):
         return None
 
 
+def _detect_grouping_fields_from_page_props(props_list):
+    """Infer grouping field candidates from a list of actual page property dicts.
+
+    Used when the database schema API returns 0 properties (linked database views).
+    Collects unique values per select field across all pages to estimate cardinality.
+    """
+    # Aggregate unique values per select field
+    field_values = {}  # name → set of values
+    for props in props_list:
+        for name, prop in props.items():
+            if prop.get('type') != 'select':
+                continue
+            if name.lower() in _GROUPING_FIELD_BLOCKLIST:
+                continue
+            val = (prop.get('select') or {}).get('name', '')
+            if val:
+                field_values.setdefault(name, set()).add(val)
+
+    candidates = []
+    for name, vals in field_values.items():
+        if 0 < len(vals) < 20:
+            candidates.append((name, list(vals)))
+
+    # Sort: prefer fields with "分类" in the name, then by cardinality descending
+    def sort_key(item):
+        name, vals = item
+        priority = 0 if '分类' in name or 'category' in name.lower() else 1
+        return (priority, -len(vals))
+
+    candidates.sort(key=sort_key)
+    return [name for name, _ in candidates]
+
+
 def detect_grouping_fields(schema):
     """Return candidate select field names for directory grouping.
 
     Rules:
     - Only 'select' type (not multi_select, which maps one entry to multiple dirs)
-    - < 20 unique options
+    - < 20 unique options  (schema path) or any non-empty value (props path)
     - Name not in blocklist (status/priority/difficulty fields)
-    - Sorted by option count descending (most discriminating first)
+    - Sorted by option count descending (schema) or by name (props fallback)
+
+    schema can be either:
+    - A Notion database schema dict (has 'properties' key with 'select.options')
+    - A list of actual page property dicts from get_page_metadata() (fallback)
     """
     if not schema:
         return []
+
+    # Detect if schema is actually a list of page-properties dicts (fallback path)
+    if isinstance(schema, list):
+        return _detect_grouping_fields_from_page_props(schema)
+
     properties = schema.get('properties', {})
+
+    # Linked database views return 0 properties — fall through to empty
+    if not properties:
+        return []
+
     candidates = []
     for name, prop in properties.items():
         if prop.get('type') != 'select':
@@ -1758,8 +1805,8 @@ def prompt_grouping_fields(candidates, schema):
 
     Returns list of 0, 1, or 2 field names.
     """
-    # Build display with option samples
-    props = schema.get('properties', {}) if schema else {}
+    # Build display with option samples (schema may be a list of page-props in fallback mode)
+    props = schema.get('properties', {}) if (schema and isinstance(schema, dict)) else {}
     print('\n  Multiple grouping field candidates found:')
     print('    0. No grouping (flat export)')
     for i, name in enumerate(candidates[:4], start=1):
@@ -1972,14 +2019,38 @@ def run_cli_mode(args):
                     raw_entries.append((m.group(1), m.group(2).strip()))
 
             if raw_entries:
-                # Feature 1: determine grouping fields for this database
-                schema = analyze_database_schema(root_id)
-                grouping_fields = get_grouping_for_database(root_id, schema) if schema else []
-
-                # Fetch metadata per entry (last_edited_time + properties for grouping)
-                db_pages = []
+                # Fetch metadata per entry first (needed for both grouping and cache)
+                db_pages_meta = []
                 for entry_id, entry_title in raw_entries:
                     meta = get_page_metadata(entry_id)
+                    db_pages_meta.append((entry_id, entry_title, meta))
+
+                # Feature 1: determine grouping fields for this database
+                explicit_grouping = getattr(args, 'grouping', '')
+                if explicit_grouping:
+                    # User specified grouping fields via CLI arg — use directly
+                    grouping_fields = [f.strip() for f in explicit_grouping.split(',') if f.strip()]
+                    print(f'  Grouping by: {" / ".join(grouping_fields)}')
+                    # Persist choice so next run doesn't re-ask
+                    cfg = load_db_config()
+                    cfg['databases'][root_id] = {
+                        'grouping_fields': grouping_fields,
+                        'configured_at': datetime.datetime.utcnow().isoformat() + 'Z',
+                    }
+                    save_db_config(cfg)
+                else:
+                    schema = analyze_database_schema(root_id)
+                    schema_props = (schema or {}).get('properties', {})
+                    if not schema_props:
+                        # Linked view or inaccessible schema — infer from actual page properties
+                        all_props = [meta['properties'] for _, _, meta in db_pages_meta if meta]
+                        schema_fallback = all_props
+                    else:
+                        schema_fallback = schema
+                    grouping_fields = get_grouping_for_database(root_id, schema_fallback)
+
+                db_pages = []
+                for entry_id, entry_title, meta in db_pages_meta:
                     props = meta['properties'] if meta else {}
                     group = build_group_path(props, grouping_fields)
                     db_pages.append({
@@ -2146,6 +2217,9 @@ def main():
     cli_parser.add_argument('--folder', '-f', required=True, help='Target folder name in vault')
     cli_parser.add_argument('--force', '-F', action='store_true',
                             help='Bypass cache and re-sync all pages')
+    cli_parser.add_argument('--grouping', '-g', default='',
+                            help='Comma-separated field names to use as directory grouping, '
+                                 'e.g. "一级分类,二级分类". Overrides db_config.json.')
 
     # List mode
     subparsers.add_parser('list', help='List available Notion pages and databases')
